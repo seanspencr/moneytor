@@ -1,3 +1,8 @@
+# Moneytor
+Side project to burn my excess AI weekly token
+Can track income and outcome by listening to notification
+All data saved in firestore, no server is being maintained
+
 This is a Kotlin Multiplatform project targeting Android, iOS, Web.
 
 * [/iosApp](./iosApp/iosApp) contains an iOS application. Even if you’re sharing your UI with Compose Multiplatform,
