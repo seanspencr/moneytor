@@ -1,0 +1,44 @@
+# IDE & OS
+*.iml
+.idea
+.DS_Store
+
+# Kotlin & Gradle
+.kotlin
+.gradle
+**/build/
+!src/**/build/
+local.properties
+captures
+.externalNativeBuild
+.cxx
+
+# Android & Release Signing
+*.jks
+*.keystore
+keystore.properties
+
+# iOS / Xcode
+xcuserdata
+*.xcodeproj/*
+!*.xcodeproj/project.pbxproj
+!*.xcodeproj/xcshareddata/
+!*.xcodeproj/project.xcworkspace/
+!*.xcworkspace/contents.xcworkspacedata
+**/xcshareddata/WorkspaceSettings.xcsettings
+*.p12
+*.mobileprovision
+
+# Web / Node
+node_modules/
+
+# Firebase & Secrets (.firebaserc is intentionally tracked)
+**/google-services.json
+**/GoogleService-Info.plist
+.firebase/
+firebase-debug.log*
+firestore-debug.log*
+ui-debug.log*
+.env
+.env.*
+*service-account*.json

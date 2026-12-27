@@ -1,0 +1,321 @@
+rules_version = '2';
+
+// ============================================================================
+// Assumed Data Model — Moneytor Personal Finance Tracker
+// ============================================================================
+//
+// Pure-client Android + Firebase app with strict per-user data isolation under
+// /users/{uid}. All access outside explicitly matched paths is denied.
+//
+// Collection: /users/{uid}
+// Document ID: Firebase Auth UID ({uid})
+// Access: Owner only for get, create, update, delete. Collection list is DENIED.
+// Fields (all required; no extraneous fields permitted):
+//   - displayName: string (length 0..100)
+//   - email: string (length 0..200)
+//   - activeCurrency: string (enum: 'IDR', 'USD', 'JPY', 'TWD')
+//   - activeInterval: string (enum: 'WEEKLY', 'MONTHLY', 'YEARLY')
+//   - onboardingCompleted: bool
+//   - createdAtEpochMs: int (> 0, immutable on update)
+//   - updatedAtEpochMs: int (> 0)
+//
+// Collection: /users/{uid}/budgetConfigs/{interval}
+// Document ID: 'WEEKLY' | 'MONTHLY' | 'YEARLY'
+// Access: Owner only for get (validates {interval}), list (scoped to owner),
+//         create, update, delete.
+// Fields (all required; no extraneous fields permitted):
+//   - interval: string (must equal path {interval}; enum: 'WEEKLY', 'MONTHLY', 'YEARLY')
+//   - overallLimitMinor: int (0..10000000000000)
+//   - currencyCode: string (enum: 'IDR', 'USD', 'JPY', 'TWD')
+//   - categoryLimits: map (size 0..100; dynamic map of categoryId -> limitMinor)
+//   - updatedAtEpochMs: int (> 0)
+//
+// Collection: /users/{uid}/budgetSnapshots/{periodKey}
+// Document ID: Period key matching
+//   ^([0-9]{4}-W(0[1-9]|[1-4][0-9]|5[0-3])|[0-9]{4}-(0[1-9]|1[0-2])|[0-9]{4})$
+// Access: Owner only for get (validates {periodKey}), list (scoped to owner),
+//         create, update, delete.
+// Fields (all required; no extraneous fields permitted):
+//   - periodKey: string (must equal path {periodKey} and match interval format)
+//   - interval: string (enum: 'WEEKLY', 'MONTHLY', 'YEARLY')
+//   - overallLimitMinor: int (0..10000000000000)
+//   - currencyCode: string (enum: 'IDR', 'USD', 'JPY', 'TWD')
+//   - categoryLimits: map (size 0..100; dynamic map of categoryId -> limitMinor)
+//   - updatedAtEpochMs: int (> 0)
+//
+// Collection: /users/{uid}/categories/{catId}
+// Document ID: Category identifier
+// Access: Owner only for read, create, update, delete.
+// Fields (all required; no extraneous fields permitted):
+//   - name: string (length 1..50)
+//   - type: string (enum: 'EXPENSE', 'INCOME')
+//   - iconKey: string (length 1..40)
+//   - colorHex: int
+//   - isDefault: bool
+//   - isArchived: bool
+//   - sortOrder: int (0..10000)
+//
+// Collection: /users/{uid}/transactions/{txId}
+// Document ID: Transaction identifier
+// Access: Owner only for read, create, update, delete.
+// Fields (all required; no extraneous fields permitted):
+//   - type: string (enum: 'EXPENSE', 'INCOME')
+//   - amountMinor: int (1..10000000000000)
+//   - currencyCode: string (enum: 'IDR', 'USD', 'JPY', 'TWD')
+//   - categoryId: string (length 1..80)
+//   - note: string (length 0..200)
+//   - occurredAtEpochMs: int (> 0)
+//   - createdAtEpochMs: int (> 0, immutable on update)
+//   - updatedAtEpochMs: int (> 0)
+//
+// ============================================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ========================================================================
+    // Helper Functions
+    // ========================================================================
+
+    // Verify the request comes from an authenticated Firebase Auth user.
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Verify the authenticated user owns the path scoped to {uid}.
+    function isOwner(uid) {
+      return isAuthenticated() && request.auth.uid == uid;
+    }
+
+    // Enforce exact document schema: all required fields present, no extra fields.
+    function hasExactFields(data, fields) {
+      return data.keys().hasAll(fields) && data.keys().hasOnly(fields);
+    }
+
+    // Ensure specified immutable fields are untouched during an update.
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // Validate string type and inclusive character length bounds.
+    function isStringWithLength(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    // Validate a positive integer Unix epoch timestamp in milliseconds.
+    function isPositiveEpochMs(val) {
+      return val is int && val > 0;
+    }
+
+    // Validate supported currency codes.
+    function isValidCurrency(code) {
+      return code is string && code in ['IDR', 'USD', 'JPY', 'TWD'];
+    }
+
+    // Validate supported budget intervals.
+    function isValidInterval(interval) {
+      return interval is string && interval in ['WEEKLY', 'MONTHLY', 'YEARLY'];
+    }
+
+    // Validate supported category / transaction types.
+    function isValidTransactionType(txType) {
+      return txType is string && txType in ['EXPENSE', 'INCOME'];
+    }
+
+    // Validate budget snapshot periodKey format (YYYY-Www | YYYY-MM | YYYY).
+    function isValidPeriodKey(periodKey) {
+      return periodKey is string &&
+        periodKey.matches('^([0-9]{4}-W(0[1-9]|[1-4][0-9]|5[0-3])|[0-9]{4}-(0[1-9]|1[0-2])|[0-9]{4})$');
+    }
+
+    // Ensure periodKey format aligns with the snapshot's interval enum.
+    function isPeriodKeyConsistentWithInterval(periodKey, interval) {
+      return (interval == 'WEEKLY' && periodKey.matches('^[0-9]{4}-W(0[1-9]|[1-4][0-9]|5[0-3])$')) ||
+             (interval == 'MONTHLY' && periodKey.matches('^[0-9]{4}-(0[1-9]|1[0-2])$')) ||
+             (interval == 'YEARLY' && periodKey.matches('^[0-9]{4}$'));
+    }
+
+    // Validate categoryLimits map type and entry count ceiling.
+    function isValidCategoryLimitsMap(limits) {
+      return limits is map && limits.size() <= 100;
+    }
+
+    // ========================================================================
+    // Domain Validators (invoked on BOTH create and update)
+    // ========================================================================
+
+    function isValidUser(data) {
+      return hasExactFields(data, [
+          'displayName',
+          'email',
+          'activeCurrency',
+          'activeInterval',
+          'onboardingCompleted',
+          'createdAtEpochMs',
+          'updatedAtEpochMs'
+        ]) &&
+        isStringWithLength(data.displayName, 0, 100) &&
+        isStringWithLength(data.email, 0, 200) &&
+        isValidCurrency(data.activeCurrency) &&
+        isValidInterval(data.activeInterval) &&
+        data.onboardingCompleted is bool &&
+        isPositiveEpochMs(data.createdAtEpochMs) &&
+        isPositiveEpochMs(data.updatedAtEpochMs);
+    }
+
+    function isValidBudgetConfig(data, pathInterval) {
+      return hasExactFields(data, [
+          'interval',
+          'overallLimitMinor',
+          'currencyCode',
+          'categoryLimits',
+          'updatedAtEpochMs'
+        ]) &&
+        isValidInterval(pathInterval) &&
+        data.interval is string &&
+        data.interval == pathInterval &&
+        data.overallLimitMinor is int &&
+        data.overallLimitMinor >= 0 &&
+        data.overallLimitMinor <= 10000000000000 &&
+        isValidCurrency(data.currencyCode) &&
+        isValidCategoryLimitsMap(data.categoryLimits) &&
+        isPositiveEpochMs(data.updatedAtEpochMs);
+    }
+
+    function isValidBudgetSnapshot(data, pathPeriodKey) {
+      return hasExactFields(data, [
+          'periodKey',
+          'interval',
+          'overallLimitMinor',
+          'currencyCode',
+          'categoryLimits',
+          'updatedAtEpochMs'
+        ]) &&
+        isValidPeriodKey(pathPeriodKey) &&
+        data.periodKey is string &&
+        data.periodKey == pathPeriodKey &&
+        isValidInterval(data.interval) &&
+        isPeriodKeyConsistentWithInterval(pathPeriodKey, data.interval) &&
+        data.overallLimitMinor is int &&
+        data.overallLimitMinor >= 0 &&
+        data.overallLimitMinor <= 10000000000000 &&
+        isValidCurrency(data.currencyCode) &&
+        isValidCategoryLimitsMap(data.categoryLimits) &&
+        isPositiveEpochMs(data.updatedAtEpochMs);
+    }
+
+    function isValidCategory(data) {
+      return hasExactFields(data, [
+          'name',
+          'type',
+          'iconKey',
+          'colorHex',
+          'isDefault',
+          'isArchived',
+          'sortOrder'
+        ]) &&
+        isStringWithLength(data.name, 1, 50) &&
+        isValidTransactionType(data.type) &&
+        isStringWithLength(data.iconKey, 1, 40) &&
+        data.colorHex is int &&
+        data.isDefault is bool &&
+        data.isArchived is bool &&
+        data.sortOrder is int &&
+        data.sortOrder >= 0 &&
+        data.sortOrder <= 10000;
+    }
+
+    function isValidTransaction(data) {
+      return hasExactFields(data, [
+          'type',
+          'amountMinor',
+          'currencyCode',
+          'categoryId',
+          'note',
+          'occurredAtEpochMs',
+          'createdAtEpochMs',
+          'updatedAtEpochMs'
+        ]) &&
+        isValidTransactionType(data.type) &&
+        data.amountMinor is int &&
+        data.amountMinor > 0 &&
+        data.amountMinor <= 10000000000000 &&
+        isValidCurrency(data.currencyCode) &&
+        isStringWithLength(data.categoryId, 1, 80) &&
+        isStringWithLength(data.note, 0, 200) &&
+        isPositiveEpochMs(data.occurredAtEpochMs) &&
+        isPositiveEpochMs(data.createdAtEpochMs) &&
+        isPositiveEpochMs(data.updatedAtEpochMs);
+    }
+
+    // ========================================================================
+    // Default Deny (all unmatched paths and subcollections are blocked)
+    // ========================================================================
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ========================================================================
+    // User-Scoped Collections
+    // ========================================================================
+
+    match /users/{uid} {
+      // Owner can read their own profile; listing /users is explicitly forbidden
+      // to prevent user enumeration and PII discovery.
+      allow get: if isOwner(uid);
+      allow list: if false;
+      allow create: if isOwner(uid) && isValidUser(request.resource.data);
+      allow update: if isOwner(uid) &&
+        isValidUser(request.resource.data) &&
+        areImmutableFieldsUnchanged(['createdAtEpochMs']) &&
+        request.resource.data.createdAtEpochMs == resource.data.createdAtEpochMs;
+      allow delete: if isOwner(uid);
+
+      // Active budget configurations keyed by interval ('WEEKLY' | 'MONTHLY' | 'YEARLY').
+      match /budgetConfigs/{interval} {
+        allow get: if isOwner(uid) && isValidInterval(interval);
+        allow list: if isOwner(uid);
+        allow create: if isOwner(uid) &&
+          isValidInterval(interval) &&
+          isValidBudgetConfig(request.resource.data, interval);
+        allow update: if isOwner(uid) &&
+          isValidInterval(interval) &&
+          isValidBudgetConfig(request.resource.data, interval);
+        allow delete: if isOwner(uid) && isValidInterval(interval);
+      }
+
+      // Historical budget snapshots keyed by periodKey (YYYY-Www | YYYY-MM | YYYY).
+      match /budgetSnapshots/{periodKey} {
+        allow get: if isOwner(uid) && isValidPeriodKey(periodKey);
+        allow list: if isOwner(uid);
+        allow create: if isOwner(uid) &&
+          isValidPeriodKey(periodKey) &&
+          isValidBudgetSnapshot(request.resource.data, periodKey);
+        allow update: if isOwner(uid) &&
+          isValidPeriodKey(periodKey) &&
+          isValidBudgetSnapshot(request.resource.data, periodKey);
+        allow delete: if isOwner(uid) && isValidPeriodKey(periodKey);
+      }
+
+      // User-defined and default expense/income categories.
+      match /categories/{catId} {
+        allow read: if isOwner(uid);
+        allow create: if isOwner(uid) && isValidCategory(request.resource.data);
+        allow update: if isOwner(uid) && isValidCategory(request.resource.data);
+        allow delete: if isOwner(uid);
+      }
+
+      // User financial transactions (expenses and income).
+      match /transactions/{txId} {
+        allow read: if isOwner(uid);
+        allow create: if isOwner(uid) && isValidTransaction(request.resource.data);
+        allow update: if isOwner(uid) &&
+          isValidTransaction(request.resource.data) &&
+          areImmutableFieldsUnchanged(['createdAtEpochMs']) &&
+          request.resource.data.createdAtEpochMs == resource.data.createdAtEpochMs;
+        allow delete: if isOwner(uid);
+      }
+    }
+  }
+}
